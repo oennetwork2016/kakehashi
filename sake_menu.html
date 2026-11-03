@@ -613,6 +613,9 @@ function on(id, ev, fn) {
 }
 
 function loadData() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem('sakeData')||'null'); } catch(e) {}
+  if (Array.isArray(saved) && saved.length) { data = saved; buildKuraColors(); renderAll(); return; }
   const extra = getExtra();
   data = SEED.map(d => {
     const ex = extra[d.name] || {};
@@ -638,7 +641,7 @@ async function loadFromGas() {
       const ex = extra[d.name] || {};
       return { ...d, img: ex.img||d.img||'', date: ex.date||d.date||'', kan: ex.kan!==undefined?ex.kan:!!d.kan, categories: ex.categories||d.categories||[], aroma: ex.aroma||d.aroma||'' };
     });
-    buildKuraColors(); renderAll();
+    buildKuraColors(); saveExtra(); renderAll();
     const inp = document.getElementById('gas-url'); if(inp) inp.value = url;
     setMsg('gas-msg','✓ スプレッドシートからデータを取得しました','ok');
   } catch(e) { setMsg('gas-msg','❌ 取得失敗: '+e.message,'err'); }
@@ -658,6 +661,7 @@ async function doExport() {
 // ===== EXTRA DATA (localStorage) =====
 function getExtra() { try { return JSON.parse(localStorage.getItem('sakeExtra')||'{}'); } catch { return {}; } }
 function saveExtra() {
+  try { localStorage.setItem('sakeData', JSON.stringify(data)); } catch(e) { console.warn('save failed', e); }
   const ex = {};
   data.forEach(d => { ex[d.name] = { img:d.img||'', date:d.date||'', stock:d.stock, price:d.price, kan:d.kan, categories:d.categories||[], aroma:d.aroma||'', kuchi:d.kuchi||'', ntan:d.ntan||'' }; });
   localStorage.setItem('sakeExtra', JSON.stringify(ex));
