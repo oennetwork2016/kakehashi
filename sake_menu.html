@@ -307,6 +307,7 @@ body{font-family:'Hiragino Sans','Noto Sans JP',sans-serif;background:var(--bg);
         <div class="sbr">
           <span class="slbl" id="admin-cnt"></span>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <span id="sync-badge" style="font-size:11px;align-self:center"></span><span id="reload-msg" style="display:none"></span>
             <button class="btn-sm" id="logout-btn">ログアウト</button>
             <button class="btn btn-green" id="export-btn">📤 シートに書き出し</button>
             <button class="btn btn-gold" id="add-btn">＋ 新規追加</button>
@@ -517,6 +518,7 @@ let kuraColors = {};
 let fKuchi='', fNtan='', fAroma='', fKura='', fCat='', fStock=false, fKan=false;
 let bulkSel = new Set();
 let editIdx = null;
+let editName = null;
 let adminTab = 'list';
 
 // ===== INIT =====
@@ -524,18 +526,18 @@ function init() {
   // イベント登録
   on('tab-menu','click',()=>switchTab('menu'));
   on('tab-admin','click',()=>switchTab('admin'));
-  on('reload-btn','click', loadFromGas);
+  on('reload-btn','click', ()=>manualSync('reload-msg'));
   on('login-btn','click', tryLogin);
   on('pw','keydown', e=>{ if(e.key==='Enter') tryLogin(); });
   on('logout-btn','click', doLogout);
-  on('export-btn','click', doExport);
-  on('export-btn2','click', doExport);
+  on('export-btn','click', ()=>manualSync('export-msg'));
+  on('export-btn2','click', ()=>manualSync('export-msg'));
   on('add-btn','click',()=>openForm(null));
   on('atab-list','click',()=>switchAdmin('list'));
   on('atab-bulk','click',()=>switchAdmin('bulk'));
   on('atab-sync','click',()=>switchAdmin('sync'));
   on('gas-save-btn','click', saveGasUrl);
-  on('gas-test-btn','click', loadFromGas);
+  on('gas-test-btn','click', ()=>manualSync('gas-msg'));
   on('search','input', renderMenu);
   on('admin-search','input', renderAdminList);
   on('sort','change', renderMenu);
@@ -604,6 +606,12 @@ function init() {
 
   // データ読み込み（即座にフォールバック）
   loadData();
+  // 起動時・画面に戻った時・5分ごとにシートと同期（他の端末の変更を取り込む）
+  if (gasUrl()) syncNow();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && gasUrl() && Date.now() - lastSyncAt > 60000) syncNow();
+  });
+  setInterval(() => { if (!document.hidden && gasUrl() && Date.now() - lastSyncAt > 300000) syncNow(); }, 60000);
 }
 
 // null安全なaddEventListener
@@ -612,59 +620,258 @@ function on(id, ev, fn) {
   if (el) el.addEventListener(ev, fn);
 }
 
+// ===== 保存・同期 =====
+// 方針：スプレッドシートを「正」とする。
+// この端末での変更は「操作（追加・変更・削除）」として記録し、GASへは操作だけを送る。
+// GASはその行・その列だけを書き換えるので、他の端末の変更や、
+// アプリが使わない列（仕入価格など）は消えない。
+const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbzdXZf5nYeIuYIlPp0YE5zYzwB6dzr-fq29s9i5-1FiUcnTtCdW3jSEo6esglAZGGx5/exec'; // ← GASのURLをここに入れると、全端末で設定なしに連携します
+const APP_FIELDS = ['img','date','aroma','kan','categories']; // シートに列が無い場合がある項目
+const BASE_FIELDS = ['kura','name','mai','place','kuchi','ntan','detail','price','desc','stock'];
+
+const LS = {
+  get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
+  set(k,v){ try { localStorage.setItem(k,v); return true; } catch(e){ console.warn('保存失敗', k, e); return false; } },
+};
+let storageOk = true;
+let syncing = null, syncAgain = false, pushTimer = null;
+let lastSyncError = '', gasOld = false, lastSyncAt = 0;
+
+function gasUrl(){ return (LS.get('gasUrl') || DEFAULT_GAS_URL || '').trim(); }
+function clone(o){ return JSON.parse(JSON.stringify(o)); }
+function getExtra(){ try { return JSON.parse(LS.get('sakeExtra')||'{}')||{}; } catch(e){ return {}; } }
+function getPending(){ try { const p = JSON.parse(LS.get('sakePending')||'[]'); return Array.isArray(p) ? p : []; } catch(e){ return []; } }
+function setPending(p){ if (!LS.set('sakePending', JSON.stringify(p))) storageOk = false; updateSyncBadge(); }
+
+function normItem(d) {
+  d = d || {};
+  const price = (d.price===null || d.price===undefined || d.price==='') ? null : (parseInt(d.price) || null);
+  return {
+    kura: String(d.kura||'').trim(), name: String(d.name||'').trim(),
+    mai: String(d.mai||''), place: String(d.place||''), kuchi: String(d.kuchi||''), ntan: String(d.ntan||''),
+    aroma: String(d.aroma||''), detail: String(d.detail||''), price, desc: String(d.desc||''),
+    stock: d.stock === true || d.stock === 'true', kan: d.kan === true || d.kan === 'true',
+    categories: Array.isArray(d.categories) ? d.categories.filter(Boolean) : [],
+    img: String(d.img||''), date: String(d.date||''),
+  };
+}
+function sameVal(a,b){ return JSON.stringify(a===undefined?null:a) === JSON.stringify(b===undefined?null:b); }
+function diffFields(before, after) {
+  const f = {};
+  Object.keys(after).forEach(k => { if (!sameVal(before[k], after[k])) f[k] = after[k]; });
+  return f;
+}
+
+// 操作を一覧に適用（GAS側と同じルール：銘柄名で対象を探す）
+function applyOps(list, ops) {
+  const out = clone(list);
+  ops.forEach(op => {
+    if (op.t === 'del') { const i = out.findIndex(x => x.name === op.name); if (i >= 0) out.splice(i, 1); return; }
+    let i = out.findIndex(x => x.name === (op.old || op.name));
+    if (i < 0 && op.old) i = out.findIndex(x => x.name === op.name);
+    if (i >= 0) out[i] = normItem({ ...out[i], ...clone(op.fields||{}), name: op.name });
+    else out.push(normItem({ ...clone(op.item||op.fields||{}), name: op.name }));
+  });
+  return out;
+}
+
+// ---- 端末への保存 ----
+function persistLocal() {
+  const ex = {};
+  data.forEach(d => { ex[d.name] = { img:d.img||'', date:d.date||'', kan:!!d.kan, categories:d.categories||[], aroma:d.aroma||'' }; });
+  storageOk = LS.set('sakeData', JSON.stringify(data)) && LS.set('sakeExtra', JSON.stringify(ex));
+  updateSyncBadge();
+}
+function recordOps(ops) {
+  if (!ops.length) return;
+  setPending(getPending().concat(ops));
+  persistLocal();
+  scheduleAutoPush();
+}
+// 一覧を入れ替える（一括編集の選択は銘柄名で引き継ぐ）
+function setData(list) {
+  const selNames = [...bulkSel].map(i => data[i] && data[i].name).filter(Boolean);
+  data = list;
+  bulkSel = new Set(data.map((d,i) => selNames.includes(d.name) ? i : -1).filter(i => i >= 0));
+  persistLocal(); buildKuraColors(); renderAll();
+}
+
 function loadData() {
   let saved = null;
-  try { saved = JSON.parse(localStorage.getItem('sakeData')||'null'); } catch(e) {}
-  if (Array.isArray(saved) && saved.length) { data = saved; buildKuraColors(); renderAll(); return; }
+  try { saved = JSON.parse(LS.get('sakeData')||'null'); } catch(e) {}
+  const hasSaved = Array.isArray(saved) && saved.length > 0;
+  if (hasSaved) data = saved.map(normItem);
+  else data = SEED.map(normItem);
+  // 初回（この版を初めて開いた）時は、端末の内容をシートへ移す準備をする
+  if (LS.get('sakePending') === null && LS.get('sakeMigrated') === null) LS.set('sakeNeedMigrate', '1');
+  if (LS.get('sakePending') === null) setPending([]);
+  buildKuraColors(); renderAll(); updateSyncBadge();
+}
+
+// ---- 通信 ----
+async function fetchT(url, opt, ms) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...(opt||{}), signal: ctrl.signal }); }
+  catch(e) { throw new Error(e.name === 'AbortError' ? '時間切れ（通信が遅いかGASが応答しません）' : '通信できません（オフライン？）'); }
+  finally { clearTimeout(t); }
+}
+async function fetchSheet(url) {
+  const res = await fetchT(url, {}, 20000);
+  if (!res.ok) throw new Error('シート取得 HTTP ' + res.status);
+  let json;
+  try { json = await res.json(); } catch(e) { throw new Error('シートの応答を読めません（GASの公開設定を確認）'); }
+  if (json && json.error) throw new Error('GAS: ' + json.error);
+  if (!Array.isArray(json)) throw new Error('シートの応答が不正です');
+  const rows = json.filter(d => d && String(d.name||'').trim());
+  const v2 = rows.length === 0 ? null : rows.some(r => r._v === 2);
+  // シートに列がある項目だけシートを正とし、無い項目はこの端末の値で補う
+  const has = {};
+  APP_FIELDS.forEach(f => { has[f] = v2 !== false && rows.some(r => r[f] !== undefined); });
   const extra = getExtra();
-  data = SEED.map(d => {
-    const ex = extra[d.name] || {};
-    return { ...d, img: ex.img||d.img||'', date: ex.date||d.date||'', stock: ex.stock!==undefined ? ex.stock : d.stock, price: ex.price!==undefined ? ex.price : d.price, kan: ex.kan!==undefined ? ex.kan : d.kan, categories: ex.categories||d.categories||[], aroma: ex.aroma||d.aroma||'', kuchi: ex.kuchi||d.kuchi||'', ntan: ex.ntan||d.ntan||'' };
+  const list = rows.map(r => {
+    const ex = extra[String(r.name).trim()] || {};
+    const it = { ...r };
+    APP_FIELDS.forEach(f => { if (!has[f]) it[f] = ex[f]; });
+    return normItem(it);
   });
-  buildKuraColors();
-  renderAll();
+  return { list, v2, has };
+}
+async function postOps(url, ops) {
+  const res = await fetchT(url, { method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'}, body: JSON.stringify({ action:'apply', ops }) }, 30000);
+  let json;
+  try { json = await res.json(); } catch(e) { throw new Error('書き込みの応答を読めません（GASの再デプロイが必要かもしれません）'); }
+  if (json && json.error === '不明なアクション') { gasOld = true; throw new Error('GASが古い版です（更新・再デプロイが必要）'); }
+  if (!json || json.error || !json.success) throw new Error('GAS: ' + ((json && json.error) || '書き込み応答が不正'));
+  return json;
 }
 
-async function loadFromGas() {
-  const url = localStorage.getItem('gasUrl') || '';
-  if (!url) { setMsg('gas-msg','GASのURLが設定されていません','err'); return; }
-  setMsg('gas-msg','取得中…','');
-  try {
-    const ctrl = new AbortController();
-    setTimeout(() => ctrl.abort(), 8000);
-    const res = await fetch(url, { signal: ctrl.signal });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const json = await res.json();
-    if (!Array.isArray(json) || !json.length) throw new Error('データが空です');
-    const extra = getExtra();
-    data = json.filter(d => d.name).map(d => {
-      const ex = extra[d.name] || {};
-      return { ...d, img: ex.img||d.img||'', date: ex.date||d.date||'', kan: ex.kan!==undefined?ex.kan:!!d.kan, categories: ex.categories||d.categories||[], aroma: ex.aroma||d.aroma||'' };
+// シートにアプリ専用の列（開栓日など）がまだ無い時、この端末の値で埋める操作（確認不要：空の列に書くだけ）
+function buildBackfillOps(sheetList, has) {
+  const missing = APP_FIELDS.filter(f => !has[f]);
+  if (!missing.length) return [];
+  const local = new Map(data.map(d => [d.name, d]));
+  const ops = [];
+  sheetList.forEach(sh => {
+    const d = local.get(sh.name); if (!d) return;
+    const fields = {};
+    missing.forEach(f => { const v = d[f]; if (v && (!Array.isArray(v) || v.length)) fields[f] = v; });
+    if (Object.keys(fields).length) ops.push({ t:'up', name: sh.name, fields, item: clone(d) });
+  });
+  return ops;
+}
+// 旧版からの移行：この端末で「追加」「変更」した分だけを操作にする（元データのままの項目は送らない）
+function buildMigrationOps(sheetList) {
+  const seedMap = new Map(SEED.map(s => [s.name, normItem(s)]));
+  const sheetMap = new Map(sheetList.map(s => [s.name, s]));
+  const ops = []; let added = 0, changed = 0;
+  data.forEach(d => {
+    const seed = seedMap.get(d.name), sh = sheetMap.get(d.name);
+    if (!sh) {
+      if (!seed) { ops.push({ t:'up', name:d.name, fields:clone(d), item:clone(d) }); added++; }
+      return; // 元データにあってシートに無いものは追加しない（シート側で削除された可能性）
+    }
+    if (!seed) return; // この端末で追加済み＆シートにもある＝反映済み
+    const fields = {};
+    Object.keys(d).forEach(k => {
+      if (k === 'name' || APP_FIELDS.includes(k)) return;
+      if (!sameVal(seed[k], d[k]) && !sameVal(sh[k], d[k])) fields[k] = d[k];
     });
-    buildKuraColors(); saveExtra(); renderAll();
-    const inp = document.getElementById('gas-url'); if(inp) inp.value = url;
-    setMsg('gas-msg','✓ スプレッドシートからデータを取得しました','ok');
-  } catch(e) { setMsg('gas-msg','❌ 取得失敗: '+e.message,'err'); }
+    if (Object.keys(fields).length) { ops.push({ t:'up', name:d.name, fields, item:clone(d) }); changed++; }
+  });
+  return { ops, added, changed };
 }
 
-async function doExport() {
-  const url = localStorage.getItem('gasUrl') || '';
-  if (!url) { alert('先に「連携設定」タブでGASのURLを設定してください'); switchAdmin('sync'); return; }
-  setMsg('export-msg','書き出し中…','');
-  try {
-    const res = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({action:'write', data}) });
-    const json = await res.json();
-    setMsg('export-msg','✓ スプレッドシートへの書き出しが完了しました','ok');
-  } catch(e) { setMsg('export-msg','❌ 書き出しに失敗しました: '+e.message,'err'); }
+function syncNow(interactive) {
+  interactive = interactive === true;
+  if (syncing) { syncAgain = true; return syncing; }
+  syncing = (async () => {
+    const url = gasUrl();
+    if (!url) { updateSyncBadge(); return { ok:false, msg:'GASのURLが未設定です（この端末だけに保存されています）' }; }
+    setSyncBadge('同期中…', '');
+    try {
+      let { list, v2, has } = await fetchSheet(url);
+      if (v2 === false) gasOld = true;
+
+      // 旧版からの移行（1回だけ）
+      if (LS.get('sakeNeedMigrate') === '1' && !gasOld) {
+        const mig = buildMigrationOps(list);
+        LS.set('sakeBackup', JSON.stringify({ at: new Date().toISOString(), data }));
+        if (mig.ops.length) {
+          const ok = confirm(`この端末で登録・変更したお酒をスプレッドシートに反映します。\n・シートに無いお酒の追加：${mig.added}件\n・内容の更新：${mig.changed}件\n（シートの行の削除はしません）\n\nOK：反映する／キャンセル：シートの内容に合わせる`);
+          if (ok) setPending(mig.ops.concat(getPending()));
+        }
+        LS.set('sakeNeedMigrate', '0'); LS.set('sakeMigrated', '1');
+      }
+      // アプリ専用の列がシートに無ければ、この端末の値で埋める
+      if (!gasOld && v2) {
+        const bf = buildBackfillOps(list, has);
+        if (bf.length) setPending(bf.concat(getPending()));
+      }
+
+      const sent = getPending();
+      if (sent.length && !gasOld) {
+        await postOps(url, sent);
+        setPending(getPending().slice(sent.length)); // 送信中に増えた操作は残す
+        ({ list } = await fetchSheet(url));          // 反映後の正しい状態を取り直す
+      }
+      // GASが古く移行もできない間は、この端末のデータを正として表示し続ける（追加した酒を隠さない）
+      if (!(gasOld && LS.get('sakeNeedMigrate') === '1')) setData(applyOps(list, getPending()));
+      lastSyncError = gasOld ? 'GASの更新が必要' : '';
+      lastSyncAt = Date.now();
+      updateSyncBadge();
+      if (gasOld) return { ok:false, msg:'シートの読み込みはできましたが、GASが古いため書き込みを止めています（連携設定の説明を参照）' };
+      return { ok:true, msg: sent.length ? `✓ シートに反映しました（${sent.length}件の変更）` : '✓ シートの最新内容を読み込みました' };
+    } catch(e) {
+      lastSyncError = e.message;
+      updateSyncBadge();
+      return { ok:false, msg:'❌ ' + e.message + '（変更はこの端末に残っています）' };
+    }
+  })();
+  return syncing.finally(() => {
+    syncing = null;
+    if (syncAgain) { syncAgain = false; if (getPending().length) scheduleAutoPush(); }
+  });
+}
+function scheduleAutoPush() {
+  if (!gasUrl()) return;
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(() => syncNow(), 1500);
+}
+async function manualSync(msgId) {
+  if (!gasUrl()) {
+    alert('先に「連携設定」タブでGASのURLを設定してください');
+    switchAdmin('sync'); return;
+  }
+  setMsg(msgId, '同期中…', '');
+  const r = await syncNow(true);
+  setMsg(msgId, r.msg, r.ok ? 'ok' : 'err');
+  if (msgId === 'reload-msg') showToast(r.msg);
 }
 
-// ===== EXTRA DATA (localStorage) =====
-function getExtra() { try { return JSON.parse(localStorage.getItem('sakeExtra')||'{}'); } catch { return {}; } }
-function saveExtra() {
-  try { localStorage.setItem('sakeData', JSON.stringify(data)); } catch(e) { console.warn('save failed', e); }
-  const ex = {};
-  data.forEach(d => { ex[d.name] = { img:d.img||'', date:d.date||'', stock:d.stock, price:d.price, kan:d.kan, categories:d.categories||[], aroma:d.aroma||'', kuchi:d.kuchi||'', ntan:d.ntan||'' }; });
-  localStorage.setItem('sakeExtra', JSON.stringify(ex));
+// ---- 状態表示 ----
+function setSyncBadge(t, cls) {
+  const el = document.getElementById('sync-badge');
+  if (el) { el.textContent = t; el.style.color = cls==='ok' ? '#2e7d32' : cls==='warn' ? '#c0392b' : '#888'; }
+}
+function updateSyncBadge() {
+  const n = getPending().length, url = gasUrl();
+  if (!storageOk) setSyncBadge('⚠ この端末に保存できません（プライベートモード等）', 'warn');
+  else if (!url) setSyncBadge(n ? `⚠ シート未連携：この端末だけに保存中` : '⚠ シート未連携', 'warn');
+  else if (gasOld) setSyncBadge('⚠ GASの更新が必要（書き込み停止中）', 'warn');
+  else if (n) setSyncBadge(`⚠ シート未反映 ${n}件` + (lastSyncError ? `（${lastSyncError}）` : ''), 'warn');
+  else if (lastSyncError) setSyncBadge(`⚠ ${lastSyncError}`, 'warn');
+  else setSyncBadge('✓ シートと同期済み', 'ok');
+}
+function showToast(t) {
+  let el = document.getElementById('toast');
+  if (!el) {
+    el = document.createElement('div'); el.id = 'toast';
+    el.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:rgba(40,30,20,.92);color:#fff;font-size:13px;padding:10px 16px;border-radius:10px;z-index:100000;max-width:90vw;text-align:center';
+    document.body.appendChild(el);
+  }
+  el.textContent = t; el.style.display = '';
+  clearTimeout(el._t); el._t = setTimeout(() => { el.style.display = 'none'; }, 4000);
 }
 
 // ===== COLORS =====
@@ -682,7 +889,7 @@ function renderAll() {
   renderMenu();
   renderAdminList();
   renderBulkList();
-  const inp = document.getElementById('gas-url'); if(inp) inp.value = localStorage.getItem('gasUrl')||'';
+  const inp = document.getElementById('gas-url'); if(inp && document.activeElement !== inp) inp.value = gasUrl();
 }
 
 function rebuildChipStates() {
@@ -961,33 +1168,38 @@ function applyBulk() {
   const date  = document.getElementById('bulk-date').value;
   const kuchi = document.getElementById('bulk-kuchi').value;
   const ntan  = document.getElementById('bulk-ntan').value;
-  let changed = 0;
+  const ops = [];
   bulkSel.forEach(i => {
     if (i >= data.length) return;
+    const before = clone(data[i]);
     if (stock!=='') data[i].stock = stock==='true';
     if (price!=='') data[i].price = parseInt(price)||null;
     if (pct!=='' && data[i].price) data[i].price = Math.round(data[i].price*(1+parseFloat(pct)/100)/10)*10;
     if (date!=='') data[i].date = date;
     if (kuchi!=='') data[i].kuchi = kuchi;
     if (ntan!=='') data[i].ntan = ntan;
-    changed++;
+    const fields = diffFields(before, data[i]);
+    if (Object.keys(fields).length) ops.push({ t:'up', name:data[i].name, fields, item:clone(data[i]) });
   });
-  saveExtra(); bulkSel=new Set();
+  recordOps(ops); bulkSel = new Set();
   renderMenu(); renderAdminList(); renderBulkList();
   document.getElementById('bulk-panel').style.display = 'none';
-  alert(`${changed}件を更新しました！`);
+  alert(`${ops.length}件を更新しました！`);
 }
 
 // ===== GAS =====
 function saveGasUrl() {
   const v = (document.getElementById('gas-url').value||'').trim();
-  localStorage.setItem('gasUrl', v);
-  setMsg('gas-msg', v ? '✓ URLを保存しました' : 'URLをクリアしました', 'ok');
+  LS.set('gasUrl', v);
+  gasOld = false; lastSyncError = '';
+  updateSyncBadge();
+  if (v) manualSync('gas-msg'); else setMsg('gas-msg', 'URLをクリアしました', 'ok');
 }
 
 // ===== FORM =====
 function openForm(idx) {
   editIdx = idx;
+  editName = idx===null ? null : data[idx].name;
   document.getElementById('form-title').textContent = idx===null ? '新規追加' : '銘柄を編集';
   const s = idx===null ? {} : data[idx];
   ['name','kura','mai','kuchi','ntan','aroma','place','detail','desc'].forEach(k => {
@@ -1014,10 +1226,12 @@ function closeForm() {
 function saveForm() {
   const name = document.getElementById('f-name').value.trim();
   if (!name) { alert('銘柄名を入力してください'); return; }
+  const kura = document.getElementById('f-kura').value.trim();
+  if (!kura) { alert('酒蔵を入力してください'); return; }
   const catMap = {junmai:'純米酒',daiginjo:'大吟醸',ginjo:'吟醸',genshu:'原酒',nigori:'にごり',nama:'生酒',muroka:'無濾過'};
   const categories = Object.entries(catMap).filter(([id])=>document.getElementById('fc-'+id).checked).map(([,v])=>v);
-  const d = {
-    name, kura: document.getElementById('f-kura').value.trim(),
+  const d = normItem({
+    name, kura,
     mai:  document.getElementById('f-mai').value.trim(),
     kuchi:document.getElementById('f-kuchi').value,
     ntan: document.getElementById('f-ntan').value,
@@ -1031,17 +1245,35 @@ function saveForm() {
     kan:  document.getElementById('f-kan').checked,
     categories,
     img:  document.getElementById('f-img').value.trim(),
-  };
-  if (editIdx===null) data.push(d); else data[editIdx] = d;
-  saveExtra(); buildKuraColors();
-  renderMenu(); renderAdminList(); renderBulkList();
+  });
+  // 編集中に同期で並びが変わっても、銘柄名で対象を特定する
+  let idx = -1;
+  if (editIdx !== null) idx = (data[editIdx] && data[editIdx].name === editName) ? editIdx : data.findIndex(x => x.name === editName);
+  const dup = data.findIndex(x => x.name === name);
+  if (dup >= 0 && dup !== idx) { alert('同じ銘柄名がすでに登録されています。名前を変えてください。'); return; }
+  if (idx < 0) {
+    data.push(d);
+    recordOps([{ t:'up', name, fields:clone(d), item:clone(d) }]);
+  } else {
+    const fields = diffFields(data[idx], d);
+    data[idx] = d;
+    const op = { t:'up', name, fields, item:clone(d) };
+    if (editName && editName !== name) op.old = editName;
+    if (Object.keys(fields).length) recordOps([op]);
+  }
+  buildKuraColors();
+  renderAll();
   closeForm();
 }
 function deleteItem(i) {
-  if (!confirm('この銘柄を削除しますか？')) return;
+  const it = data[i]; if (!it) return;
+  if (!confirm(`「${it.name}」を削除しますか？\n（スプレッドシートの行も削除されます）`)) return;
+  const selNames = [...bulkSel].map(k => data[k] && data[k].name).filter(n => n && n !== it.name);
   data.splice(i, 1);
-  saveExtra(); buildKuraColors();
-  renderMenu(); renderAdminList(); renderBulkList();
+  bulkSel = new Set(data.map((d,k) => selNames.includes(d.name) ? k : -1).filter(k => k >= 0));
+  recordOps([{ t:'del', name: it.name }]);
+  buildKuraColors();
+  renderAll();
 }
 
 // ===== IMAGE =====
